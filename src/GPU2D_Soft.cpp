@@ -18,6 +18,9 @@
 
 #include "GPU_Soft.h"
 #include "GPU_ColorOp.h"
+#if defined(__aarch64__) && !defined(__AARCH64EB__)
+#include <arm_neon.h>
+#endif
 
 namespace melonDS
 {
@@ -345,8 +348,33 @@ void SoftRenderer2D::DrawScanline_BGOBJ(u32 line, u32* dst)
         case 7: DrawScanlineBGMode7(line); break;
     }
 
-    // color special effects
-    // can likely be optimized
+    // A normal effect needs a first target and a nonzero mode.
+    // Forced sprite and 3D blending still need a second target.
+    const u32 blend = GPU2D.BlendCnt;
+    const u32 mode = (blend >> 6) & 3;
+    if (!(blend & 0xFF00) && (mode < 2 || !(blend & 0x3F)))
+    {
+        memcpy(dst, BGOBJLine, 256 * sizeof(u32));
+        return;
+    }
+
+    if (!mode || !(blend & 0x3F))
+    {
+        // Only forced blending can apply. Copy groups with no special
+        // top pixels, and use the full compositor for every other group.
+        for (int i = 0; i < 256; i += 8)
+        {
+            u32 flags = 0;
+            for (int j = 0; j < 8; j++)
+                flags |= BGOBJLine[i+j];
+            if (!(flags & 0xC0000000))
+                memcpy(dst+i, BGOBJLine+i, 8 * sizeof(u32));
+            else
+                for (int j = 0; j < 8; j++)
+                    dst[i+j] = ColorComposite(i+j, BGOBJLine[i+j], BGOBJLine[256+i+j]);
+        }
+        return;
+    }
 
     for (int i = 0; i < 256; i++)
     {
@@ -441,6 +469,75 @@ void SoftRenderer2D::DrawBG_Text(u32 line, u32 bgnum)
     }
     else
         tilemapaddr += ((yoff & 0xF8) << 3);
+
+#if defined(__aarch64__) && !defined(__AARCH64EB__)
+    if constexpr (!mosaic)
+    {
+        // Character rows start on a multiple of their size, so the VRAM
+        // mask can be applied once to the whole 4- or 8-byte load.
+        auto drawRows = [&](auto packed)
+        {
+            constexpr bool wide = sizeof(packed) == 8;
+            constexpr unsigned bits = wide ? 8 : 4;
+            const u32 flag = 0x01000000u << bgnum;
+            const u32 window = 1u << bgnum;
+
+            for (int i = 0; i < 256; )
+            {
+                const u32 map = tilemapaddr + ((xoff & 0xF8) >> 2) + ((xoff & widexmask) << 3);
+                const u16 tile = *(u16*)&bgvram[map & bgvrammask];
+                const u32 y = (yoff & 7) ^ ((tile >> 11 & 1) * 7);
+                const u32 row = (tile & 0x3FF) * 8 + y;
+                memcpy(&packed, &bgvram[(tilesetaddr + row * sizeof(packed)) & bgvrammask], sizeof(packed));
+
+                const int start = xoff & 7;
+                const int count = std::min(8 - start, 256 - i);
+                if (packed)
+                {
+                    u16* colors;
+                    if constexpr (wide)
+                        colors = extpal ? GPU2D.GetBGExtPal(extpalslot, tile >> 12) : pal;
+                    else
+                        colors = pal + ((tile & 0xF000) >> 8);
+
+                    if (tile & (1 << 10))
+                    {
+                        if constexpr (wide)
+                            packed = __builtin_bswap64(packed);
+                        else
+                        {
+                            packed = __builtin_bswap32(packed);
+                            packed = ((packed & 0x0F0F0F0Fu) << 4) | ((packed & 0xF0F0F0F0u) >> 4);
+                        }
+                    }
+
+                    auto plot = [&](int j, u32 index)
+                    {
+                        if (index && (WindowMask[i+j] & window))
+                            DrawPixel(&BGOBJLine[i+j], colors[index], flag);
+                    };
+                    constexpr u32 mask = (1u << bits) - 1;
+                    if (count == 8)
+                    {
+                        for (int j = 0; j < 8; j++)
+                            plot(j, (packed >> (j * bits)) & mask);
+                    }
+                    else
+                    {
+                        // Only the first and last tile can be partial.
+                        for (int j = 0; j < count; j++)
+                            plot(j, (packed >> ((start+j) * bits)) & mask);
+                    }
+                }
+                xoff += count;
+                i += count;
+            }
+        };
+        if (bgcnt & (1 << 7)) drawRows(u64{});
+        else                  drawRows(u32{});
+        return;
+    }
+#endif
 
     u16 curtile;
     u16* curpal;
@@ -802,8 +899,11 @@ void SoftRenderer2D::DrawBG_Extended(u32 line, u32 bgnum)
             pal = (u16*)&GPU.Palette[0];
         }
 
-        u16 curtile;
-        u16* curpal;
+        // Only the tile decode is reusable. Read the map, pixel and
+        // palette color at the point where each pixel is drawn.
+        u64 previous = ~u64{0};
+        u16* curpal = pal;
+        u32 base = 0, flip = 0;
         u8 color;
 
         yshift -= 3;
@@ -827,19 +927,20 @@ void SoftRenderer2D::DrawBG_Extended(u32 line, u32 bgnum)
 
                 if ((!((finalX|finalY) & overflowmask)))
                 {
-                    curtile = *(u16*)&bgvram[(tilemapaddr + (((((finalY & coordmask) >> 11) << yshift) + ((finalX & coordmask) >> 11)) << 1)) & bgvrammask];
+                    const u32 map = tilemapaddr + (((((finalY & coordmask) >> 11) << yshift) +
+                                                       ((finalX & coordmask) >> 11)) << 1);
+                    const u16 tile = *(u16*)&bgvram[map & bgvrammask];
+                    const u64 key = (u64{map} << 16) | tile;
+                    if (key != previous)
+                    {
+                        previous = key;
+                        if (extpal) curpal = GPU2D.GetBGExtPal(bgnum, tile >> 12);
+                        base = tilesetaddr + ((tile & 0x03FF) << 6);
+                        flip = ((tile & 0x400) ? 7 : 0) | ((tile & 0x800) ? 56 : 0);
+                    }
 
-                    if (extpal) curpal = GPU2D.GetBGExtPal(bgnum, curtile>>12);
-                    else        curpal = pal;
-
-                    // draw pixel
-                    u32 tilexoff = (finalX >> 8) & 0x7;
-                    u32 tileyoff = (finalY >> 8) & 0x7;
-
-                    if (curtile & (1<<10)) tilexoff = 7-tilexoff;
-                    if (curtile & (1<<11)) tileyoff = 7-tileyoff;
-
-                    color = bgvram[(tilesetaddr + ((curtile & 0x03FF) << 6) + (tileyoff << 3) + tilexoff) & bgvrammask];
+                    const u32 offset = ((finalY >> 5) & 56) | ((finalX >> 8) & 7);
+                    color = bgvram[(base + (offset ^ flip)) & bgvrammask];
 
                     if (color)
                         DrawPixel(&BGOBJLine[i], curpal[color], 0x01000000<<bgnum);
@@ -1054,7 +1155,7 @@ void SoftRenderer2D::DrawSprites(u32 line)
         32, 32, 16, 8,
         64, 64, 32, 8
     };
-    const s32 spriteheight[16] =
+    const u8 spriteheight[16] =
     {
         8, 8, 16, 8,
         16, 8, 32, 8,
@@ -1062,8 +1163,31 @@ void SoftRenderer2D::DrawSprites(u32 line)
         64, 32, 64, 8
     };
 
+#if defined(__aarch64__) && !defined(__AARCH64EB__)
+    // Re-read OAM on each scanline. Test eight Y ranges at a time,
+    // leaving the per-sprite X, mosaic and pixel rules below intact.
+    auto visibleSprites = [&](int base)
+    {
+        const uint16x8x4_t o = vld4q_u16(oam + base * 4);
+        const uint8x8_t attr0 = vshrn_n_u16(o.val[0], 8);
+        const uint8x8_t type = vand_u8(attr0, vdup_n_u8(3));
+        const uint8x8_t size = vorr_u8(vshr_n_u8(attr0, 6),
+            vand_u8(vshr_n_u8(vshrn_n_u16(o.val[1], 8), 4), vdup_n_u8(12)));
+        const uint8x8_t h = vqtbl1_u8(vld1q_u8(spriteheight), size);
+        const uint8x8_t height = vadd_u8(h, vand_u8(h, vceq_u8(type, vdup_n_u8(3))));
+        const uint8x8_t dy = vsub_u8(vdup_n_u8(line), vmovn_u16(o.val[0]));
+        const uint8x8_t hits = vbic_u8(vclt_u8(dy, height), vceq_u8(type, vdup_n_u8(2)));
+        return vget_lane_u64(vreinterpret_u64_u8(vshr_n_u8(hits, 7)), 0);
+    };
+
+    for (int base = 0; base < 128; base += 8)
+    for (u64 hits = visibleSprites(base); hits; hits &= hits - 1)
+    {
+        const int sprnum = base + __builtin_ctzll(hits) / 8;
+#else
     for (int sprnum = 0; sprnum < 128; sprnum++)
     {
+#endif
         u16* attrib = &oam[sprnum*4];
 
         u16 sprtype = (attrib[0] >> 8) & 0x3;

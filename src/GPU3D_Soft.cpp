@@ -1394,16 +1394,18 @@ void SoftRenderer3D::RenderPolygonScanline(RendererPolygon* rp, s32 y)
     rp->XR = rp->SlopeR.Step();
 }
 
-void SoftRenderer3D::RenderScanline(s32 y, int npolys)
+void SoftRenderer3D::RenderScanline(s32 y, u64* active, int words)
 {
-    for (int i = 0; i < npolys; i++)
+    const u64* changes = ScanlineChanges + y * words;
+    for (int i = 0; i < words; i++)
     {
-        RendererPolygon* rp = &PolygonList[i];
-        Polygon* polygon = rp->PolyData;
-
-        if (y >= polygon->YTop && (y < polygon->YBottom || (y == polygon->YTop && polygon->YBottom == polygon->YTop)))
+        // Lowest slot first, preserving the original opaque, translucent
+        // and shadow order as well as each polygon's slope steps.
+        active[i] ^= changes[i];
+        for (u64 bits = active[i]; bits; bits &= bits - 1)
         {
-            if (polygon->IsShadowMask)
+            RendererPolygon* rp = &PolygonList[i * 64 + __builtin_ctzll(bits)];
+            if (rp->PolyData->IsShadowMask)
                 RenderShadowMaskScanline(rp, y);
             else
                 RenderPolygonScanline(rp, y);
@@ -1711,18 +1713,37 @@ void SoftRenderer3D::ClearBuffers()
 
 void SoftRenderer3D::RenderPolygons(bool threaded, Polygon** polygons, int npolys)
 {
+    // Build the row transitions from this frame's list. Use a compact
+    // stride so small lists need only a few words per scanline.
+    const int words = (npolys + 63) / 64;
+    u64 active[2048 / 64] = {};
+    memset(ScanlineChanges, 0, 192 * words * sizeof(u64));
     int j = 0;
     for (int i = 0; i < npolys; i++)
     {
-        if (polygons[i]->Degenerate) continue;
-        SetupPolygon(&PolygonList[j++], polygons[i]);
+        Polygon* polygon = polygons[i];
+        if (polygon->Degenerate) continue;
+        const int slot = j++;
+        SetupPolygon(&PolygonList[slot], polygon);
+
+        // [YTop, YBottom), except a flat polygon draws exactly once.
+        const s32 top = polygon->YTop;
+        if (top >= 192) continue;
+        const s32 start = std::max<s32>(top, 0);
+        const s32 end = (polygon->YBottom == top) ? top + 1 : polygon->YBottom;
+        if (end <= start) continue;
+
+        const u64 bit = u64{1} << (slot & 63);
+        ScanlineChanges[start * words + slot / 64] |= bit;
+        if (end < 192)
+            ScanlineChanges[end * words + slot / 64] |= bit;
     }
 
-    RenderScanline(0, j);
+    RenderScanline(0, active, words);
 
     for (s32 y = 1; y < 192; y++)
     {
-        RenderScanline(y, j);
+        RenderScanline(y, active, words);
         ScanlineFinalPass(y-1);
 
         if (threaded)
