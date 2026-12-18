@@ -1088,10 +1088,31 @@ void SoftRenderer2D::InterleaveSprites(u32 prio)
     u16* pal = (u16*)&GPU.Palette[GPU2D.Num ? 0x600 : 0x200];
     u16* extpal = GPU2D.GetOBJExtPal();
 
+#if defined(__aarch64__) && !defined(__AARCH64EB__)
+    // OBJLine already contains the winning sprites after horizontal
+    // mosaic. Test the opacity and BG priority of eight pixels at once.
+    auto matchingPixels = [&](u32 base)
+    {
+        const uint16x8_t attrs = vcombine_u16(
+            vshrn_n_u32(vld1q_u32(OBJLine + base), 16),
+            vshrn_n_u32(vld1q_u32(OBJLine + base + 4), 16));
+        const uint16x8_t match = vceqq_u16(
+            vandq_u16(attrs, vdupq_n_u16(OBJ_OpaPrioMask >> 16)),
+            vdupq_n_u16(attrmask >> 16));
+        const uint8x8_t bits = vshr_n_u8(vmovn_u16(match), 7);
+        return vget_lane_u64(vreinterpret_u64_u8(bits), 0);
+    };
+
+    for (u32 base = 0; base < 256; base += 8)
+    for (u64 hits = matchingPixels(base); hits; hits &= hits - 1)
+    {
+        const u32 i = base + __builtin_ctzll(hits) / 8;
+#else
     for (u32 i = 0; i < 256; i++)
     {
         if ((OBJLine[i] & OBJ_OpaPrioMask) != attrmask)
             continue;
+#endif
         if (!(WindowMask[i] & 0x10))
             continue;
 

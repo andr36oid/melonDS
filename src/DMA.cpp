@@ -581,12 +581,25 @@ void DMA::Run9()
     }
     else
     {
+        // A DS main RAM burst can cross a 4 MiB mirror, but neither
+        // endpoint may leave the 0x02 bus region. Recheck on resumption.
+        const s64 last = s64(CurSrcAddr) + (s64(IterCount) - 1) * SrcAddrInc * 4;
+        const bool fifo = IsGXFIFODMA && NDS.ConsoleType == 0 &&
+            NDS.MainRAMMask == 0x003FFFFF && CurDstAddr == 0x04000400 && DstAddrInc == 0 &&
+            (CurSrcAddr & 0xFF000003) == 0x02000000 && last >= 0x02000000 && last < 0x03000000;
+
         while (IterCount > 0 && !Stall)
         {
             NDS.ARM9Timestamp += (UnitTimings9_32(burststart) << NDS.ARM9ClockShift);
             burststart = false;
 
-            NDS.ARM9Write32(CurDstAddr, NDS.ARM9Read32(CurSrcAddr));
+            if (fifo)
+            {
+                const u32 val = *(u32*)&NDS.MainRAM[CurSrcAddr & NDS.MainRAMMask];
+                NDS.GPU.GPU3D.Write32(0x04000400, val);
+            }
+            else
+                NDS.ARM9Write32(CurDstAddr, NDS.ARM9Read32(CurSrcAddr));
 
             CurSrcAddr += SrcAddrInc<<2;
             CurDstAddr += DstAddrInc<<2;
